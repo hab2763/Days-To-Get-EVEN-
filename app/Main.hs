@@ -17,33 +17,29 @@
 {-# LANGUAGE OverloadedLabels #-}
 module Main where
 import Control.Monad.Trans.RWS.CPS as RWS
-import Raylib.Core
-import Control.Monad
 import Utils
 import Game
-import Control.Monad.Trans
-import Raylib.Types
 import Data.Functor.Const
-import Control.Monad.Trans.Iter
-import Data.Functor.Identity
-import Control.Applicative
-import Data.List
-import Raylib.Util.Colors
-import MyLib
-import Data.Bifunctor
-import Optics
+import qualified Data.Vector as Vec
+import Data.Sum as Sum
+import Data.Row as Row
+import Raylibs
 
-pppp = tvs $ nd (Const (Rect 10 10 100 300 white))
+kk :: Rec ("render" .== Rect)
+kk = 
+    #render .== (ease @Rect [1,2,3,4])
 
-mixd :: Rect -> Rect
-mixd r = r & #width %~ (+1)
+pppp = tvs $ nd (Const @_ @() kk)
 
-
+kkk :: Vec.Vector (Sum e v) -> Vec.Vector (Sum e v)
+kkk x = fmap id x
 hate = pppp `eqls` do
     (_,_) <- ask
     return ()
+
 mx = loopGame (1,pppp) pppp ghame ghame
     where
         hates = hate
         ghame =  hates
-main = renderGame 800 600 60 mx
+        
+main = renderGame @Raylib 800 600 60 mx

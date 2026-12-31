@@ -1,40 +1,34 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE DataKinds #-}
-{-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE GADTs #-}
-{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE InstanceSigs #-}
 {-# LANGUAGE UndecidableInstances #-}
 {-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE QuantifiedConstraints #-}
+{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE OverloadedLabels #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE FunctionalDependencies #-}
 module Game (
-    fConst,
     edit,
     editC,
     eqls,
-    makeF,
-    makeF2,
-    runActions,
-    runActionsF,
+    modifyVC,
     runGame,
-    setGame,
     loopGame,
     render,
-    lok,
     for,
     before,
     every,
     everyZ,
     renderGame,
     makesF,
-    deriv,
-    derivI,
-    int,
-    defint,
-    sint,
-    sintI,
     ifcond,
     ifcondt,
     ifcondx,
@@ -44,12 +38,16 @@ module Game (
     everyVZ,
     ifcondV,
     ifcondxV,
+    editCo,
+    ease,
+    fromEase,
+    Raylib,
     Either2 (..),
     Render,
-    DComp,
-    GState,
     NoShow (..),
-    Rect (..)
+    GState,
+    GStateV,
+    Ease,
 ) where
 import Data.Functor.Compose
 import Data.Monoid
@@ -69,48 +67,41 @@ import qualified Control.Monad.Trans.RWS.CPS as RWS
 import MathTreeJ
 import Control.Monad
 import Stream
-import Raylib.Types
-import Raylib.Core.Shapes
 import Utils
 import GHC.TypeLits
-import GHC.Generics
+import Data.Sum as Sum
+import Data.Row as Row
 
-type DayComp t f x = Compose ((->) t) f (Endo x)
-type DComp t x = DayComp t Maybe x
-type GState t x = RWST t (ListF (DComp t x)) x IO ()
+---------------------------------------------
+---- CUSTOM DATATYPES
+---------------------------------------------
+
 newtype Either2 b a = Either2 { runEither2 :: Either a b }
     deriving (Functor) via (Flip Either b)
     deriving (Eq,Ord,Show) via (Flip Either b a)
 newtype NoShow f a = NoShow { runNo :: f } 
     deriving (Functor,Applicative,Foldable) via (Const f)
     deriving (Eq,Show,Ord) via (Const f a)
-data Rect = 
-    Rect { 
-        width :: Int,
-        height :: Int,
-        xpos :: Int,
-        ypos :: Int,
-        color :: Color } deriving (Generic)
+
+-------------------------------------------------------------
+----  CONVINIENT
+-------------------------------------------------------------
+
+class Ease b2 a2 | b2 -> a2 where
+    -- ease.fromEase = id
+    -- fromEase.ease = id
+    ease :: a2 -> b2
+    fromEase :: b2 -> a2
+
+-------------------------------------------------------------------
+---- RENDER CLASS (FOR RENDERING GAME OBJECTS)
+-------------------------------------------------------------------
 
 class Render f where
     render :: f a -> IO ()
 
-instance Render (Const Rect) where
-    render (Const (Rect w h x y col)) = 
-        drawRectangle x y w h col
-
-instance Render (NoShow f) where
-    render _ = return ()
-    
-instance Render Maybe where
-    render (Just _) = drawText "Just" 100 100 20 lightGray
-    render Nothing  = drawText "Nothing" 100 100 20 lightGray
-
 instance Apply Render f => Render (Data.Sum.Sum f) where
     render x = apply @Render render x
-
-instance Render (Const String) where
-    render (Const x) = drawText x 100 100 20 lightGray
 
 instance (Foldable f, Render g) => Render (Compose f g) where
     render (Compose k) = foldr (\x y -> render x >> y) (return ()) k
@@ -123,16 +114,70 @@ instance Render f => Render (Either2 (f a)) where
     render (Either2 (Left _)) = return ()
     render (Either2 (Right x)) = render x
 
+instance Render (NoShow f) where
+    render _ = return ()
+    
+instance Render Maybe where
+    render (Just _) = drawText "Just" 100 100 20 lightGray
+    render Nothing  = drawText "Nothing" 100 100 20 lightGray
 
+instance Render (Const String) where
+    render (Const x) = drawText x 100 100 20 lightGray
 
-fConst :: (t -> a) -> Const t b1 -> Const a b2
-fConst f (Const x) = Const (f x)
+instance (Render (Const a), r .! "render" ~ a) => Render (Const (Rec r)) where
+    render (Const r2) = (render (Const (r2 .! #render)))
 
-edit :: (Monad m, KnownNat (ElemIndex k e)) => (k v -> k v) -> RWST r w (Vec.Vector (Data.Sum.Sum e v)) m ()
+-------------------------------------------------
+----- HELPER UTILITIES
+-------------------------------------------------
+
+-------- TIMING UTILITIES ---------------
+
+for :: (Applicative f, Ord a, Num a) => a -> a -> (t -> t) -> f (Compose ((->) (a, b)) Maybe (Endo t))
+for tk x f =  pure $ makeF (\(t,_) -> if abs (t-tk) < x then Just f else Nothing)
+
+forV :: (Applicative f, Ord a, Num a,  KnownNat(ElemIndex k e)) => a -> a -> (k v -> k v) -> f (Compose ((->) (a, b)) Maybe (Endo (Vec.Vector (Data.Sum.Sum e v))))
+forV tk x f = for tk x (modifyV f)
+
+beforeV :: (Applicative f, KnownNat (ElemIndex k e)) => (t -> Bool) -> (k v -> k v) -> f (Compose         ((->) (a, t)) Maybe (Endo (Vec.Vector (Data.Sum.Sum e v))))
+beforeV cond f = before cond (modifyV f)
+
+everyV :: (Integral a, Monad m, KnownNat (ElemIndex k1 e),  KnownNat (ElemIndex k2 e)) => a -> a -> (k1 v -> k1 v) -> (k2 v -> k2 v) -> RWST r w (Vec.Vector (Data.Sum.Sum e v)) m ()
+everyV gT t f g2 = every gT t (modifyV f) (modifyV g2)
+
+everyVZ :: (Integral a, Monad m, KnownNat (ElemIndex k1 e),  KnownNat (ElemIndex k2 e)) => a -> a -> (k1 v -> k1 v) -> (k2 v -> k2 v) -> RWST r w (Vec.Vector (Data.Sum.Sum e v)) m ()
+everyVZ gT t f g2 = everyZ gT t (modifyV f) (modifyV g2)
+
+ifcondV :: (Num t, KnownNat (ElemIndex k1 e), KnownNat (ElemIndex k2 e)) => (t -> t -> k1 v -> k1 v) -> (k2 v -> Bool) -> (t -> Bool) -> t -> ListF      (DComp         (t, Vec.Vector (Data.Sum.Sum e v)) (Vec.Vector (Data.Sum.Sum e v)))
+ifcondV f cx ct t = ifcond (\t3 t2 -> (modifyV (f t3 t2))) (cV cx) ct t
+
+ifcondxV :: (Num b, KnownNat (ElemIndex k1 e), KnownNat (ElemIndex k2 e)) => (b -> b -> k1 v -> k1 v) -> (k2 v -> Bool) -> b -> ListF      (DComp         (b, Vec.Vector (Data.Sum.Sum e v)) (Vec.Vector (Data.Sum.Sum e v)))
+ifcondxV f cx t = ifcondV f cx (const True) t
+
+before :: Applicative f => (b -> Bool) -> (t2 -> t2) -> f (Compose ((->) (a, b)) Maybe (Endo t2))
+before cond f =  pure $ makeF (\(_,x) -> if not (cond x) then Just f else Nothing)
+
+every :: (Integral a, Monad m) => a -> a -> (t -> t) -> (t -> t) -> RWST r w t m ()
+every globalT t f g2 = if (t %% globalT) then RWS.modify f else RWS.modify g2
+
+everyZ :: (Integral a, Monad m) => a -> a -> (t -> t) -> (t -> t) -> RWST r w t m ()
+everyZ globalT t f g2 = if (t %%* globalT) then RWS.modify f else RWS.modify g2
+
+----------- HELPERS FOR MODIFYING GAMESTATE ----------------------
+
+modifyVC :: (Const k :< e) => (k -> k) -> Vec.Vector (Sum.Sum e v) -> Vec.Vector (Sum.Sum e v)
+modifyVC f s = modifyV (first @Const f) s
+
+edit :: (k :< e) => (k v -> k v) -> GState  x (Vec.Vector (Data.Sum.Sum e v)) 
 edit func = modify $ modifyV func
 
-editC :: (Monad m, KnownNat (ElemIndex (Const t) e)) => (t -> t) -> RWST r w (Vec.Vector (Data.Sum.Sum e b)) m ()
-editC func = modify $ modifyV (fConst func)
+editC :: ((Const a) :< e) => (a -> a) -> GState x (Vec.Vector (Sum.Sum e v))
+editC func = modify $ modifyV (first @Const func)
+
+editCo :: (Compose f g :< e, Functor f) => (f (g a) -> f (g a)) -> GState x (Vec.Vector (Sum.Sum e a))
+editCo func = edit (\(Compose x) -> Compose $ func x)    
+
+--------------- HELPERS FOR MAKING 'COMMANDS' ---------------------------
 
 makesF :: (t -> (t,x) -> Maybe (x -> x)) -> t -> ListF (DComp (t,x) x)
 makesF f k = (\p -> pure $ makeF2 (f p)) k
@@ -147,69 +192,18 @@ ifcondt f2 ct t = ifcond f2 (const True) ct t
 ifcondx :: Num t => (t -> t -> (b -> b)) -> (b -> Bool) -> t -> ListF (DComp (t, b) b)
 ifcondx f2 cx t = ifcond f2 cx (const True) t
 
-deriv :: (Fractional t, Num t) => t -> t -> (t -> t) -> t
-deriv dx t f =  (f (t + dx) - f (t)) / dx
+---------------------------------------------------------------------
+------------ GAME RENDERING UTILITIES & UNEXPORTED STUFF
+---------------------------------------------------------------------
 
-derivI :: (Num t, Integral t) => t -> t -> (t -> t) -> t
-derivI dx t f =  (f (t + dx) - f (t)) `div` dx
-
--- integral dx s f == {s -- inf} w/dx, f
-int :: Num x => x -> x -> (x -> x) -> [x]
-int dx s f = zipWith (\x y -> x * f y) (repeat dx) (iterate (+dx) (s+dx))
-
-defint :: (RealFrac x, Fractional x) => x -> x -> x -> (x -> x) -> [x]
-defint dx s e f = take (round (1.0 / dx) * (round $ e-s)) $ int dx s f
-
-defintI :: forall x. (Integral x, Num x) => x -> x -> x -> (x -> x) -> [x]
-defintI dx s e f = 
-    take (fromTo2 @Int $ (1 `div` dx) * (e-s)) $ int dx s (\x -> f x `div` dx)
-    where
-        fromTo2 :: forall b a. (Num a, Num b, Integral b, Integral a) => a -> b
-        fromTo2 = fromInteger . toInteger
-
-sint :: RealFrac t => t -> t -> t -> (t -> t) -> t
-sint dx s e f = sum (defint dx s e f)
-
-sintI :: (Num t, Integral t) => t -> t -> t -> (t -> t) -> t
-sintI dx s e f = sum (defintI dx s e f)
-
-for :: (Applicative f, Ord a, Num a) => a -> a -> (t -> t) -> f (Compose ((->) (a, b)) Maybe (Endo t))
-for tk x f =  pure $ makeF (\(t,_) -> if abs (t-tk) < x then Just f else Nothing)
-
--------------------
-
-
-forV :: (Applicative f, Ord a, Num a,  KnownNat(ElemIndex k e)) => a -> a -> (k v -> k v) -> f (Compose ((->) (a, b)) Maybe (Endo (Vec.Vector (Data.Sum.Sum e v))))
-forV tk x f = for tk x (modifyV f)
-
-beforeV :: (Applicative f, KnownNat (ElemIndex k e)) => (t -> Bool) -> (k v -> k v) -> f (Compose         ((->) (a, t)) Maybe (Endo (Vec.Vector (Data.Sum.Sum e v))))
-beforeV cond f = before cond (modifyV f)
-
-everyV :: (Integral a, Monad m, KnownNat (ElemIndex k1 e),  KnownNat (ElemIndex k2 e)) => a -> a -> (k1 v -> k1 v) -> (k2 v -> k2 v) -> RWST r w (Vec.Vector (Data.Sum.Sum e v)) m ()
-everyV gT t f g = every gT t (modifyV f) (modifyV g)
-
-everyVZ :: (Integral a, Monad m, KnownNat (ElemIndex k1 e),  KnownNat (ElemIndex k2 e)) => a -> a -> (k1 v -> k1 v) -> (k2 v -> k2 v) -> RWST r w (Vec.Vector (Data.Sum.Sum e v)) m ()
-everyVZ gT t f g = everyZ gT t (modifyV f) (modifyV g)
-
-ifcondV :: (Num t, KnownNat (ElemIndex k1 e), KnownNat (ElemIndex k2 e)) => (t -> t -> k1 v -> k1 v) -> (k2 v -> Bool) -> (t -> Bool) -> t -> ListF      (DComp         (t, Vec.Vector (Data.Sum.Sum e v)) (Vec.Vector (Data.Sum.Sum e v)))
-ifcondV f cx ct t = ifcond (\t3 t2 -> (modifyV (f t3 t2))) (cV cx) ct t
-
-ifcondxV :: (Num b, KnownNat (ElemIndex k1 e), KnownNat (ElemIndex k2 e)) => (b -> b -> k1 v -> k1 v) -> (k2 v -> Bool) -> b -> ListF      (DComp         (b, Vec.Vector (Data.Sum.Sum e v)) (Vec.Vector (Data.Sum.Sum e v)))
-ifcondxV f cx t = ifcondV f cx (const True) t
-
--------------------
-
-before :: Applicative f => (b -> Bool) -> (t2 -> t2) -> f (Compose ((->) (a, b)) Maybe (Endo t2))
-before cond f =  pure $ makeF (\(_,x) -> if not (cond x) then Just f else Nothing)
-
-every :: (Integral a, Monad m) => a -> a -> (t -> t) -> (t -> t) -> RWST r w t m ()
-every globalT t f g = if (t %% globalT) then RWS.modify f else RWS.modify g
-
-everyZ :: (Integral a, Monad m) => a -> a -> (t -> t) -> (t -> t) -> RWST r w t m ()
-everyZ globalT t f g = if (t %%* globalT) then RWS.modify f else RWS.modify g
+type DayComp t f x = Compose ((->) t) f (Endo x)
+type DComp t x = DayComp t Maybe x
+type GState t x = RWST t (ListF (DComp t x)) x IO ()
+type GStateV t e v = GState t (Vec.Vector (Sum.Sum e v))
+data Raylib
 
 eqls :: a -> GState (Int, a) a -> GState (Int, a) a
-_ `eqls` b = b
+_ `eqls` b2 = b2
 
 makeF :: Functor f => (t -> f (x -> x)) -> DayComp t f x
 makeF f = Compose (\t -> (\x -> Endo x) <$> f t)
@@ -218,7 +212,7 @@ makeF2 :: (t -> Maybe (x -> x)) -> DComp t x
 makeF2 f = Compose (\t -> (\x -> Endo x) <$> f t)
 
 runActions :: Functor f => p -> k -> Compose ((->) p) f (Endo k) -> f k
-runActions x y f = fmap (\g -> appEndo g y) $ (getCompose f) x
+runActions x y f = fmap (\g2 -> appEndo g2 y) $ (getCompose f) x
 
 runActionsF :: Functor f => p -> k -> (Compose ((->) p) f (Endo k), b) -> f k
 runActionsF x y = runActions x y . fst
@@ -250,26 +244,30 @@ loopGame p k x og  =
         laez <- unsafeInterleaveIO  (loopGame (first (+1) p) fstss (setGame sndss x) og)
         return (kkk : laez) 
 
-renderGame :: (Apply Render fs, Foldable t) => Int -> Int -> Int -> IO (t (Vec.Vector (Data.Sum.Sum fs a2))) -> IO ()
-renderGame w h fps p2 = do
-    p <- initWindow w h "YE"
-    join $ 
-        do
-            fmap (Prelude.foldr (runThing p) (return ())) p2
-    where
-        runThing p x y = do
-            xx <- windowShouldClose
-            case xx of
-                False -> do
-                    setTargetFPS fps
-                    lok 0 x
-                    y
-                True  -> closeWindow (Just p) >> return ()
+class GameRender g where
+    renderGame :: (Apply Render fs, Foldable t) => Int -> Int -> Int -> IO (t (Vec.Vector (Data.Sum.Sum fs a2))) -> IO ()
+    renderGameObjects :: (Apply Render fs) => Int -> Vec.Vector (Data.Sum.Sum fs a2) -> IO ()
 
-lok :: (Apply Render fs) => Int -> Vec.Vector (Data.Sum.Sum fs a2) -> IO ()
-lok _ x2 = do
-    beginDrawing
-    Vec.foldr (\x y -> (apply @Render render x) >> y) (return ()) x2
-    clearBackground black
-    endDrawing
+instance GameRender Raylib where
+    renderGame w h fps p2 = do
+        p <- initWindow w h "YE"
+        join $ 
+            do
+                fmap (Prelude.foldr (runThing p) (return ())) p2
+        where
+            runThing p x y = do
+                xx <- windowShouldClose
+                case xx of
+                    False -> do
+                        setTargetFPS fps
+                        renderGameObjects @Raylib 0 x
+                        y
+                    True  -> closeWindow (Just p) >> return ()
+
+    renderGameObjects :: (Apply Render fs) => Int -> Vec.Vector (Data.Sum.Sum fs a2) -> IO ()
+    renderGameObjects _ x2 = do
+        beginDrawing
+        Vec.foldr (\x y -> (apply @Render render x) >> y) (return ()) x2
+        clearBackground black
+        endDrawing
 

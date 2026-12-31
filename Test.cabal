@@ -63,7 +63,8 @@ executable Test
 
     other-modules:
         Utils,
-        Game
+        Game,
+        Raylibs
 
     -- LANGUAGE extensions used by modules in this package.
     -- other-extensions:
@@ -80,6 +81,7 @@ executable Test
         bifunctors,
         h-raylib,
         time,
+        row-types,
         optics
         
 
